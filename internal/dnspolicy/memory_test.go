@@ -12,6 +12,13 @@ import (
 // AdGuard was killed.
 func fakeProc(t *testing.T, availKB int, procs map[string]int) string {
 	t.Helper()
+	return fakeProcSwap(t, availKB, -1, procs)
+}
+
+// fakeProcSwap is fakeProc with a SwapFree line; a negative swapFreeKB leaves
+// the line out, as on a router with no swap configured.
+func fakeProcSwap(t *testing.T, availKB, swapFreeKB int, procs map[string]int) string {
+	t.Helper()
 	dir := t.TempDir()
 	meminfo := "MemTotal:        1010032 kB\n" +
 		"MemFree:          172524 kB\n" +
@@ -19,6 +26,9 @@ func fakeProc(t *testing.T, availKB int, procs map[string]int) string {
 		"Buffers:            1234 kB\n"
 	if availKB < 0 {
 		meminfo = "MemTotal:        1010032 kB\nMemFree:          172524 kB\n"
+	}
+	if swapFreeKB >= 0 {
+		meminfo += "SwapTotal:       504828 kB\nSwapFree:        " + itoa(swapFreeKB) + " kB\n"
 	}
 	if err := os.WriteFile(filepath.Join(dir, "meminfo"), []byte(meminfo), 0o644); err != nil {
 		t.Fatal(err)
@@ -108,7 +118,7 @@ func TestAnUnmeasurableRouterIsNotBlocked(t *testing.T) {
 // the answer depends on the household's blocklists.
 func TestTheRealRouterIsMeasurable(t *testing.T) {
 	h := RouterHeadroom()
-	if _, err := h.available(); err != nil {
+	if _, err := h.meminfo(); err != nil {
 		t.Skipf("not a Linux router: %v", err)
 	}
 	rss, err := h.adguardRSS()
@@ -116,4 +126,42 @@ func TestTheRealRouterIsMeasurable(t *testing.T) {
 		t.Skipf("no AdGuard running here: %v", err)
 	}
 	t.Logf("AdGuard resident: %d MB; headroom verdict: %q", rss/(1<<20), h.Short())
+}
+
+// zram is what the refusal tells the household to add, so a router that added
+// it must get the benefit. The numbers are the live router on 2026-11-30:
+// AdGuard at 432 MB with 425 MB available was refused, and zram-swap then
+// gave it 493 MB of free swap.
+func TestFreeSwapCountsTowardsTheRoomForARebuild(t *testing.T) {
+	procs := map[string]int{"AdGuardHome": 432544}
+	if why := headroomFor(t, 425136, procs); why == "" {
+		t.Fatal("baseline: with no swap this is the refusal measured on the live router")
+	}
+	h := ProcHeadroom{Dir: fakeProcSwap(t, 425136, 504828, procs), Process: "AdGuardHome"}
+	if why := h.Short(); why != "" {
+		t.Errorf("a router given the zram the warning asks for was still refused: %s", why)
+	}
+}
+
+// But only half of it: zram keeps what it swaps compressed in RAM, so free
+// swap is not free memory. Counting all of it would pass a rebuild that needs
+// more than the router has.
+func TestOnlyHalfOfTheFreeSwapCounts(t *testing.T) {
+	procs := map[string]int{"AdGuardHome": 568000}
+	// 321 MB available + 400/2 MB swap = 521 MB < 554 MB: refused, though
+	// available + all the swap (721 MB) would have passed.
+	h := ProcHeadroom{Dir: fakeProcSwap(t, 321320, 409600, procs), Process: "AdGuardHome"}
+	why := h.Short()
+	if why == "" {
+		t.Fatal("free swap was counted in full, as if zram cost no RAM")
+	}
+	// With swap already there, telling the household to add swap is wrong.
+	if strings.Contains(why, "giving the router swap") {
+		t.Errorf("the refusal asks for swap on a router that has it: %s", why)
+	}
+	// The control: a little more available memory and it passes.
+	h = ProcHeadroom{Dir: fakeProcSwap(t, 380000, 409600, procs), Process: "AdGuardHome"}
+	if why := h.Short(); why != "" {
+		t.Errorf("available + half the swap covers AdGuard and it was still refused: %s", why)
+	}
 }
