@@ -55,6 +55,18 @@ type Manager struct {
 	// what AdGuard fetches is exactly what this pass decided, even if a
 	// window boundary falls between the decision and the fetch.
 	served string
+	// published is the filter list text AdGuard has actually been made to
+	// load: registered with, or told to re-fetch. It is NOT the same as
+	// served. A refresh the memory guard defers (or one an AdGuard error cuts
+	// short) leaves served ahead of published, and comparing the next pass
+	// against published is what makes that pass ask again. Comparing against
+	// served lost the change for good: the next pass saw no difference, and
+	// an always-allowed site stayed blocked until AdGuard's own 24 h update.
+	published string
+	// deferredSince is when the change still waiting in served was first
+	// deferred, zero when nothing is waiting. It keeps a router that stays
+	// short of memory from repeating the same WARN every pass.
+	deferredSince time.Time
 	// lastReport is what the most recent pass did, for the page and the log.
 	lastReport Report
 	// services caches AdGuard's built-in catalogue for the settings page.
@@ -138,7 +150,8 @@ func NewManager(c Config) *Manager {
 		// Start from something AdGuard can fetch even before the first pass,
 		// so a registration that races the first tick gets a valid list rather
 		// than an empty body.
-		served: renderList(nil),
+		served:    renderList(nil),
+		published: renderList(nil),
 	}
 }
 
@@ -202,15 +215,7 @@ func (m *Manager) Tick() error {
 
 	desired := Compute(ps, plan.Pinned, observed, m.now().In(m.loc))
 
-	m.mu.Lock()
-	changed := desired.FilterList != m.served
-	m.served = desired.FilterList
-	m.mu.Unlock()
-
-	report, err := Reconcile(m.api, desired, m.listURL, changed, m.mem)
-	m.mu.Lock()
-	m.lastReport = report
-	m.mu.Unlock()
+	report, err := m.reconcileAdGuard(desired)
 	if err != nil {
 		return err
 	}
@@ -221,13 +226,63 @@ func (m *Manager) Tick() error {
 			"removed", report.ClientsRemoved, "list_changed", report.ListChanged,
 			"list_registered", report.ListRegistered, "refreshed", report.Refreshed)
 	}
-	if report.Deferred != "" {
+	m.warnUnresolved(report)
+	return nil
+}
+
+// reconcileAdGuard publishes desired to AdGuard and does the bookkeeping that
+// makes a deferred or failed filter-list write come back on the next pass.
+func (m *Manager) reconcileAdGuard(desired Desired) (Report, error) {
+	m.mu.Lock()
+	// Against what AdGuard LOADED, not what was last computed: a pending
+	// change stays a change until it is applied.
+	changed := desired.FilterList != m.published
+	// Swapped in before Reconcile: AdGuard fetches the URL during the call.
+	m.served = desired.FilterList
+	m.mu.Unlock()
+
+	report, err := Reconcile(m.api, desired, m.listURL, changed, m.mem)
+
+	m.mu.Lock()
+	m.lastReport = report
+	firstDeferral := false
+	var waited time.Duration
+	switch {
+	case err != nil:
+		// Nothing is assumed applied; the next pass retries.
+	case report.Deferred != "":
+		if m.deferredSince.IsZero() {
+			m.deferredSince = m.now()
+			firstDeferral = true
+		}
+	default:
+		// Registered, refreshed, or nothing to do: AdGuard holds this list (or,
+		// with no rules and no subscription, has nothing to hold).
+		m.published = desired.FilterList
+		if !m.deferredSince.IsZero() && (report.Refreshed || report.ListRegistered) {
+			waited = m.now().Sub(m.deferredSince)
+		}
+		m.deferredSince = time.Time{}
+	}
+	m.mu.Unlock()
+
+	if firstDeferral {
 		m.log.Warn("a DNS filter change was NOT applied to AdGuard",
 			"why", report.Deferred,
 			"effect", "always-allowed sites and DNS restriction windows are as curfew "+
-				"last managed to publish them; schedules, budgets and manual blocks are "+
-				"unaffected")
+				"last managed to publish them until it is; schedules, budgets and manual "+
+				"blocks are unaffected",
+			"what_curfew_does", "retries every pass and logs when it is applied")
 	}
+	if waited > 0 {
+		m.log.Info("a deferred DNS filter change has now been applied to AdGuard",
+			"waited", waited.Round(time.Second).String())
+	}
+	return report, err
+}
+
+// warnUnresolved is the pass's report on profiles it could not fully apply.
+func (m *Manager) warnUnresolved(report Report) {
 	if len(report.Unresolved) > 0 {
 		m.log.Warn("profiles with DNS restrictions that CANNOT be applied",
 			"profiles", report.Unresolved,
@@ -239,7 +294,6 @@ func (m *Manager) Tick() error {
 			"profiles", report.PartiallyResolved,
 			"effect", "the child is restricted on one device and not another")
 	}
-	return nil
 }
 
 // DuringAdGuardEdit runs f, which edits AdGuard's config file with AdGuard

@@ -270,10 +270,12 @@ type Report struct {
 	PartiallyResolved []string
 }
 
-// Changed reports whether anything at all was written.
+// Changed reports whether anything at all was written. A list change the
+// memory guard deferred wrote nothing, so it does not count: the Manager
+// retries it every pass, and each of those passes is not an update.
 func (r Report) Changed() bool {
 	return len(r.ClientsAdded)+len(r.ClientsUpdated)+len(r.ClientsRemoved) > 0 ||
-		r.ListChanged || r.ListRegistered || r.Refreshed
+		(r.ListChanged && r.Deferred == "") || r.ListRegistered || r.Refreshed
 }
 
 // API is the slice of AdGuard's REST interface this package needs. It is an

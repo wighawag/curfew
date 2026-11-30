@@ -2,6 +2,7 @@ package dnspolicy
 
 import (
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -609,5 +610,100 @@ func TestNoFilterListIsRegisteredWhenThereIsNothingToPublish(t *testing.T) {
 	report, _ = Reconcile(api, d, "http://192.168.1.1:8080/curfew.txt", false, nil)
 	if !report.ListRegistered {
 		t.Errorf("a household with restrictions never got its list: %v", api.calls)
+	}
+}
+
+// switchableMemory is short until room is set, like a router whose memory
+// pressure passes.
+type switchableMemory struct{ room bool }
+
+func (s *switchableMemory) Short() string {
+	if s.room {
+		return ""
+	}
+	return "no memory to rebuild the filtering engine"
+}
+
+func refreshes(calls []string) int {
+	n := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, "refresh ") {
+			n++
+		}
+	}
+	return n
+}
+
+// The live failure of 2026-11-25: an always-allowed site was saved, the
+// refresh was deferred for memory, and no later pass ever asked again, so the
+// site stayed blocked until AdGuard's own 24 h update. A deferred change must
+// stay pending and be applied as soon as the router can afford it.
+func TestADeferredFilterListRefreshIsRetriedOnceMemoryAllows(t *testing.T) {
+	const url = "http://192.168.1.1:8080/curfew.txt"
+	d := Compute(eliProfiles(), eliPinned, eliAddrs, at("09:00"))
+	api := &fakeAPI{
+		clients: []adguard.ClientObject{d.Clients["curfew-eli"]},
+		filters: []adguard.FilterList{{URL: url, Enabled: true}},
+	}
+	mem := &switchableMemory{}
+	var logs strings.Builder
+	m := NewManager(Config{API: api, Headroom: mem, ListURL: url,
+		Log: slog.New(slog.NewTextHandler(&logs, nil))})
+
+	for pass := 1; pass <= 2; pass++ {
+		report, err := m.reconcileAdGuard(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Deferred == "" || report.Refreshed {
+			t.Fatalf("pass %d: the guard should have deferred the refresh: %+v", pass, report)
+		}
+		if report.Changed() {
+			t.Errorf("pass %d: a deferral wrote nothing and must not report a change", pass)
+		}
+		if m.FilterList() != d.FilterList {
+			t.Errorf("pass %d: the new list must be served even while AdGuard has not loaded it", pass)
+		}
+	}
+	if n := strings.Count(logs.String(), "was NOT applied"); n != 1 {
+		t.Errorf("the deferral should be warned about once, not every pass; got %d:\n%s", n, logs.String())
+	}
+
+	mem.room = true
+	report, err := m.reconcileAdGuard(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Refreshed || refreshes(api.calls) != 1 {
+		t.Fatalf("the deferred change was not retried once memory allowed: %+v %v", report, api.calls)
+	}
+
+	// The control: once applied, it is not refreshed again for nothing.
+	if report, _ = m.reconcileAdGuard(d); report.Refreshed || refreshes(api.calls) != 1 {
+		t.Errorf("an applied list was refreshed again: %+v %v", report, api.calls)
+	}
+}
+
+// Same bookkeeping for a pass that fails before it reaches the refresh: the
+// change is not lost to an AdGuard that was briefly unreachable.
+func TestAFilterListChangeCutShortByAnAdGuardErrorIsRetried(t *testing.T) {
+	const url = "http://192.168.1.1:8080/curfew.txt"
+	d := Compute(eliProfiles(), eliPinned, eliAddrs, at("09:00"))
+	api := &fakeAPI{
+		clients:  []adguard.ClientObject{d.Clients["curfew-eli"]},
+		filters:  []adguard.FilterList{{URL: url, Enabled: true}},
+		failList: true,
+	}
+	m := NewManager(Config{API: api, ListURL: url})
+	if _, err := m.reconcileAdGuard(d); err == nil {
+		t.Fatal("baseline: an unreachable AdGuard must be an error")
+	}
+	api.failList = false
+	report, err := m.reconcileAdGuard(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.Refreshed {
+		t.Errorf("the change was lost to one failed pass: %+v %v", report, api.calls)
 	}
 }
